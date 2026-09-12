@@ -240,6 +240,26 @@ push field exactness (orders/positions/trades). All flagged in code comments.
   `ExchangeConnector` has no deep-book Watch method (uses `WatchSpread` for BBO), so exposing
   `WatchOrderBook` to core needs a core interface change — agree plan first.
 
+- ✅ **FUTURES PRIVATE FILLS + RECONNECT HOOK (2026-09-12, uncommitted, for the core's
+  FillManager).** `futures/stream.go`: `WatchUserTrades` on `futures.usertrades`
+  (payload `[user_id, contract]`, batch of `types.UserTrade` per push: id, order_id,
+  contract, side from the sign of `size`, role maker/taker, price, size in contracts,
+  fee, point_fee, text, ts) and `WatchOrdersWithReset` — `WatchOrders` plus an
+  `onReset` hook wired to `ws.Subscription.Reset` (runs before each (re)subscribe on
+  a (re)connected socket, before any push of that socket; NOT on the initial
+  subscribe when the socket is already up). `WatchOrders` now delegates to it (nil
+  hook). New `codec.FlexString` (string-or-number ids). `types.OrderInfo.UpdatedAtMs`
+  (`update_time(_ms)`). HARDENING: `futuresOrderPayload.Price/FillPrice` →
+  `codec.FlexDecimal` — the documented `futures.orders` WS push carries `price` /
+  `fill_price` as BARE NUMBERS while REST quotes them (same REST-vs-WS split as the
+  2026-06-13 positions bug); with `string` fields jsoniter rejected the push and
+  `WatchOrders` dropped every frame. Tests (`futures/stream_test.go`):
+  usertrades dispatch + subscribe payload + credentials guard, number-or-string
+  decode, WS-shaped orders push, reset-before-push across a server-side drop.
+  CALIBRATION (no reachable env here): `futures.usertrades` field names/types and
+  the relative order of `futures.orders` vs `futures.usertrades` frames of one fill
+  (the core deliberately takes the cumulative only from usertrades until measured).
+
 ### v1.0 scope decisions (approved)
 - Trading transport: **REST-only** (WS order entry deferred — still deferred).
 - Orderbook: **BBO (book_ticker) + REST snapshot** in v1.0/v2.0; the incremental engine

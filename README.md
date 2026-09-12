@@ -31,7 +31,7 @@ gate.Client                       root: shared signer, REST transport, logger, c
   │    ├─ Trading()    REST: create/amend/cancel (single + batch), cancel-all, countdown
   │    ├─ Account()    REST: positions, leverage, position mode, close
   │    ├─ MarketData() REST: contracts, order book, candlesticks, tickers
-  │    └─ Stream()     WS:  book ticker (BBO), order book (L2), tickers, trades, orders, positions
+  │    └─ Stream()     WS:  book ticker (BBO), order book (L2), tickers, trades, orders (+reset hook), usertrades, positions
   ├─ Spot() → spot.Client         Gate Spot (currency pairs, base amounts)
   │    ├─ Trading()    REST: create/amend(PATCH)/cancel (single + batch), cancel-all, countdown
   │    ├─ Account()    REST: per-currency balances (available/locked)

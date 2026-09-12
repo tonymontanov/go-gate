@@ -10,7 +10,11 @@ GATE WIRE NOTES:
   - size/left are signed integers (contracts); positive=buy, negative=sell.
   - create_time/finish_time are float seconds; create_time_ms/finish_time_ms,
     when present, are epoch milliseconds and take precedence.
-  - price/fill_price are decimal strings.
+  - price/fill_price are decimal strings in REST responses but BARE NUMBERS in
+    the futures.orders WebSocket push (the same REST-vs-WS inconsistency Gate has
+    for positions), so the shared payload types them as codec.FlexDecimal.
+  - update_time/update_time_ms mark the last change (present in the WS push and
+    in FuturesOrder); mapped to OrderInfo.UpdatedAtMs.
   - batch create responses add succeeded/label/detail per element.
 */
 
@@ -24,27 +28,30 @@ import (
 	"github.com/shopspring/decimal"
 	gate "github.com/tonymontanov/go-gate/v2"
 	"github.com/tonymontanov/go-gate/v2/futures/types"
+	"github.com/tonymontanov/go-gate/v2/internal/codec"
 )
 
 // futuresOrderPayload — Gate FuturesOrder wire shape (the fields the SDK consumes).
 type futuresOrderPayload struct {
-	ID           int64   `json:"id"`
-	Contract     string  `json:"contract"`
-	CreateTime   float64 `json:"create_time"`
-	CreateTimeMs float64 `json:"create_time_ms"`
-	FinishTime   float64 `json:"finish_time"`
-	FinishTimeMs float64 `json:"finish_time_ms"`
-	FinishAs     string  `json:"finish_as"`
-	Status       string  `json:"status"`
-	Size         int64   `json:"size"`
-	Iceberg      int64   `json:"iceberg"`
-	Price        string  `json:"price"`
-	Left         int64   `json:"left"`
-	FillPrice    string  `json:"fill_price"`
-	Tif          string  `json:"tif"`
-	Text         string  `json:"text"`
-	IsClose      bool    `json:"is_close"`
-	IsReduceOnly bool    `json:"is_reduce_only"`
+	ID           int64             `json:"id"`
+	Contract     string            `json:"contract"`
+	CreateTime   float64           `json:"create_time"`
+	CreateTimeMs float64           `json:"create_time_ms"`
+	UpdateTime   float64           `json:"update_time"`
+	UpdateTimeMs float64           `json:"update_time_ms"`
+	FinishTime   float64           `json:"finish_time"`
+	FinishTimeMs float64           `json:"finish_time_ms"`
+	FinishAs     string            `json:"finish_as"`
+	Status       string            `json:"status"`
+	Size         int64             `json:"size"`
+	Iceberg      int64             `json:"iceberg"`
+	Price        codec.FlexDecimal `json:"price"`
+	Left         int64             `json:"left"`
+	FillPrice    codec.FlexDecimal `json:"fill_price"`
+	Tif          string            `json:"tif"`
+	Text         string            `json:"text"`
+	IsClose      bool              `json:"is_close"`
+	IsReduceOnly bool              `json:"is_reduce_only"`
 }
 
 // batchFuturesOrderPayload — a single element of a batch_orders response: a
@@ -78,9 +85,9 @@ func orderInfoFromPayload(p *futuresOrderPayload, rateLimits map[string]string) 
 	info.Size = decimalAbsInt(p.Size)
 	info.Left = decimalAbsInt(p.Left)
 
-	var price decimal.Decimal = mustDecimal(p.Price)
+	var price decimal.Decimal = p.Price.Decimal
 	info.Price = price
-	info.FillPrice = mustDecimal(p.FillPrice)
+	info.FillPrice = p.FillPrice.Decimal
 	if price.IsZero() {
 		info.OrderType = types.OrderTypeMarket
 	} else {
@@ -94,6 +101,7 @@ func orderInfoFromPayload(p *futuresOrderPayload, rateLimits map[string]string) 
 	info.Close = p.IsClose
 	info.CreatedAtMs = epochMs(p.CreateTimeMs, p.CreateTime)
 	info.FinishedAtMs = epochMs(p.FinishTimeMs, p.FinishTime)
+	info.UpdatedAtMs = epochMs(p.UpdateTimeMs, p.UpdateTime)
 	info.RateLimits = rateLimits
 	return info
 }

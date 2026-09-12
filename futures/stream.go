@@ -5,7 +5,8 @@ DESCRIPTION:
 WebSocket subscription sub-client for the Gate Futures section. One shared
 ws.Conn carries both public and private channels (Gate authenticates per
 subscribe). Public: WatchBookTicker (BBO), WatchTickers + WatchMarkPrice/
-WatchLastPrice/WatchIndexPrice (tickers), WatchTrades. Private: WatchOrders,
+WatchLastPrice/WatchIndexPrice (tickers), WatchTrades. Private: WatchOrders
+(+ WatchOrdersWithReset with a (re)connect hook), WatchUserTrades (fills),
 WatchPositions (require credentials; payload needs the account user id, fetched
 once lazily from GET /futures/{settle}/accounts).
 
@@ -44,6 +45,7 @@ const (
 	chanTickers    = "futures.tickers"
 	chanTrades     = "futures.trades"
 	chanOrders     = "futures.orders"
+	chanUserTrades = "futures.usertrades"
 	chanPositions  = "futures.positions"
 	chanOrderBook  = "futures.order_book_update"
 	pingChannel    = "futures.ping"
@@ -362,6 +364,22 @@ func (s *StreamClient) WatchOrderBook(ctx context.Context, contract string, inte
 // WatchOrders subscribes to the account's order updates for a contract. Pass an
 // empty contract to receive updates for all contracts.
 func (s *StreamClient) WatchOrders(ctx context.Context, contract string, handler func([]types.OrderInfo), errHandler func(error)) error {
+	return s.WatchOrdersWithReset(ctx, contract, handler, errHandler, nil)
+}
+
+/*
+WatchOrdersWithReset is WatchOrders plus a (re)connect hook. onReset (optional)
+runs synchronously from the connection supervisor right before the orders
+channel is (re)subscribed on a freshly (re)connected socket — once per connect
+that happens after this call, the first one included when the shared socket was
+not yet up. It does NOT run for the initial subscribe on an already-open socket:
+a consumer that must start from a clean state seeds itself once after this call
+returns. Because it runs before any push of the new socket is dispatched, a
+consumer that builds state from the pushes (an open-orders ledger) can re-seed
+from REST there — pushes emitted while the socket was down are gone for good.
+Keep onReset quick: it runs under the connection's subscription lock.
+*/
+func (s *StreamClient) WatchOrdersWithReset(ctx context.Context, contract string, handler func([]types.OrderInfo), errHandler func(error), onReset func()) error {
 	var payload []string
 	var err error
 	payload, err = s.privatePayload(ctx, contract)
@@ -375,6 +393,7 @@ func (s *StreamClient) WatchOrders(ctx context.Context, contract string, handler
 		Channel: chanOrders,
 		Payload: payload,
 		Private: true,
+		Reset:   onReset,
 		Handler: func(event string, result []byte) {
 			var payloads []futuresOrderPayload
 			if err := codec.Unmarshal(result, &payloads); err != nil {
@@ -388,6 +407,83 @@ func (s *StreamClient) WatchOrders(ctx context.Context, contract string, handler
 					continue
 				}
 				out = append(out, orderInfoFromPayload(&payloads[i], nil))
+			}
+			if len(out) > 0 {
+				handler(out)
+			}
+		},
+	})
+}
+
+// userTradePush — one element of a futures.usertrades push. Gate documents id and
+// order_id as strings and fee/point_fee as bare numbers, but the WS pushes are
+// not consistent with REST about quoting (see positions), so every id/decimal
+// field decodes number-or-string. size is signed (positive = buy).
+type userTradePush struct {
+	ID           codec.FlexString  `json:"id"`
+	CreateTime   codec.FlexDecimal `json:"create_time"`
+	CreateTimeMs codec.FlexDecimal `json:"create_time_ms"`
+	Contract     string            `json:"contract"`
+	OrderID      codec.FlexString  `json:"order_id"`
+	Size         int64             `json:"size"`
+	Price        codec.FlexDecimal `json:"price"`
+	Role         string            `json:"role"`
+	Text         string            `json:"text"`
+	Fee          codec.FlexDecimal `json:"fee"`
+	PointFee     codec.FlexDecimal `json:"point_fee"`
+}
+
+func (p *userTradePush) toUserTrade() types.UserTrade {
+	// A non-numeric id (not expected from Gate) degrades to 0 rather than
+	// dropping the fill.
+	var id int64
+	id, _ = codec.ParseInt64(string(p.ID))
+	return types.UserTrade{
+		ID:       id,
+		OrderID:  string(p.OrderID),
+		Contract: p.Contract,
+		Side:     sideFromSize(p.Size),
+		Role:     p.Role,
+		Price:    p.Price.Decimal,
+		Size:     decimalAbsInt(p.Size),
+		Fee:      p.Fee.Decimal,
+		PointFee: p.PointFee.Decimal,
+		Text:     p.Text,
+		Ts:       epochMs(p.CreateTimeMs.InexactFloat64(), p.CreateTime.InexactFloat64()),
+	}
+}
+
+// WatchUserTrades subscribes to the account's private fills (futures.usertrades)
+// for a contract. Pass an empty contract to receive fills for all contracts. The
+// handler gets one batch per push; unlike futures.orders (average fill_price,
+// size/left), each element is ONE trade with its own price, size, id and role.
+func (s *StreamClient) WatchUserTrades(ctx context.Context, contract string, handler func([]types.UserTrade), errHandler func(error)) error {
+	var payload []string
+	var err error
+	payload, err = s.privatePayload(ctx, contract)
+	if err != nil {
+		invokeErr(errHandler, err)
+		return err
+	}
+	var conn *ws.Conn = s.connection()
+	conn.Start(ctx)
+	return conn.Subscribe(&ws.Subscription{
+		Channel: chanUserTrades,
+		Payload: payload,
+		Private: true,
+		Handler: func(event string, result []byte) {
+			var pushes []userTradePush
+			if err := codec.Unmarshal(result, &pushes); err != nil {
+				s.logParse("usertrades", err)
+				return
+			}
+			var out []types.UserTrade = make([]types.UserTrade, 0, len(pushes))
+			var i int
+			for i = 0; i < len(pushes); i++ {
+				if contract != "" && pushes[i].Contract != contract {
+					continue
+				}
+				out = append(out, pushes[i].toUserTrade())
 			}
 			if len(out) > 0 {
 				handler(out)

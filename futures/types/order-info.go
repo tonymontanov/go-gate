@@ -46,6 +46,9 @@ type OrderInfo struct {
 	CreatedAtMs int64
 	// FinishedAtMs — finish time in epoch milliseconds (0 if still open).
 	FinishedAtMs int64
+	// UpdatedAtMs — last change time in epoch milliseconds (update_time_ms of
+	// the futures.orders push / FuturesOrder; 0 when Gate omits it).
+	UpdatedAtMs int64
 	// RateLimits — Gate rate-limit headers from the response that produced this
 	// OrderInfo (may be empty).
 	RateLimits map[string]string
