@@ -33,6 +33,10 @@ Three-layer composition (mirrors go-okx):
 - Gate DOES return rate headers `X-Gate-RateLimit-*` → collected and passed to `RateLimitEventObserver`.
 
 ## Roadmap
+- ✅ **v2.9.0** (2026-11-24) — connection liveness: REST HTTP/2 health check (PING after 1 s
+  without incoming frames, connection closed if unanswered in 2 s); WS reconnect backoff restarts
+  after a connection that lived ≥ 30 s (it only grew before). The desk core sets
+  `WS.PingInterval` 5 s + `WS.ReadTimeout` 8 s to detect a stalled socket.
 - ✅ **M1** — module + internal scaffolding (auth/rest/codec/gateerr/gatelog) + root package
   (client/config/errors/logger/rate-limit-event). Build/vet/gofmt clean; unit + transport tests green.
 - ✅ **M2** — `futures/` section: `Client` + factory (`gate_futures` terminology), `types/`
