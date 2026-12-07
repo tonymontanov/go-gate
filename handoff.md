@@ -37,6 +37,10 @@ Three-layer composition (mirrors go-okx):
   without incoming frames, connection closed if unanswered in 2 s); WS reconnect backoff restarts
   after a connection that lived ≥ 30 s (it only grew before). The desk core sets
   `WS.PingInterval` 5 s + `WS.ReadTimeout` 8 s to detect a stalled socket.
+- ✅ **v2.10.0** (2026-12-07) — WS connection lifetime: the shared section connection lives until
+  `StreamClient.Close` (before, the ctx of the FIRST `Watch*` owned it and its cancellation
+  silenced every stream of the section); the ctx of a `Watch*` now removes only that handler, and
+  the last handler of a channel also unsubscribes it on the server (a private unsubscribe is signed).
 - ✅ **M1** — module + internal scaffolding (auth/rest/codec/gateerr/gatelog) + root package
   (client/config/errors/logger/rate-limit-event). Build/vet/gofmt clean; unit + transport tests green.
 - ✅ **M2** — `futures/` section: `Client` + factory (`gate_futures` terminology), `types/`
