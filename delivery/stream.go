@@ -16,15 +16,20 @@ Gate routes delivery by CONNECTION, reusing the "futures.*" channel namespace on
 that socket. Confirm host + channel prefix live.
 
 GENERAL PATTERN PER WATCH*:
-  1. Lazily create + Start the shared ws.Conn under ctx (first ctx wins).
+  1. Lazily create + Start the shared ws.Conn (it lives until Close).
   2. Register a subscription whose handler parses the push and filters by
      contract, then invokes the user callback.
   3. Return nil, or a setup error (e.g. private channel without credentials),
      which is also delivered to errHandler.
 
 Local parse errors are logged and dropped (not sent to errHandler) to avoid
-noise on a single malformed frame. The stream lives until the ctx passed to the
-first Watch* is cancelled, or the section's connection is closed.
+noise on a single malformed frame.
+
+A Watch* handler lives until its ctx is cancelled (the handler is removed;
+the last handler of a channel+payload also unsubscribes it on the server) or
+the section's connection is closed (StreamClient.Close). Cancelling a ctx
+never closes the shared connection (up to v2.9.0 the ctx of the FIRST Watch*
+owned it and its cancellation silenced every stream of the section).
 */
 
 package delivery
@@ -144,7 +149,7 @@ func (p *bookTickerPush) toBookTicker() types.BookTicker {
 func (s *StreamClient) WatchBookTicker(ctx context.Context, contract string, handler func(types.BookTicker), errHandler func(error)) error {
 	var conn *ws.Conn = s.connection()
 	conn.Start(ctx)
-	return conn.Subscribe(&ws.Subscription{
+	return conn.SubscribeContext(ctx, &ws.Subscription{
 		Channel: chanBookTicker,
 		Payload: []string{contract},
 		Handler: func(event string, result []byte) {
@@ -166,7 +171,7 @@ func (s *StreamClient) WatchBookTicker(ctx context.Context, contract string, han
 func (s *StreamClient) WatchTickers(ctx context.Context, contract string, handler func(types.Ticker), errHandler func(error)) error {
 	var conn *ws.Conn = s.connection()
 	conn.Start(ctx)
-	return conn.Subscribe(&ws.Subscription{
+	return conn.SubscribeContext(ctx, &ws.Subscription{
 		Channel: chanTickers,
 		Payload: []string{contract},
 		Handler: func(event string, result []byte) {
@@ -215,7 +220,7 @@ func (p *tradePush) toPublicTrade() types.PublicTrade {
 func (s *StreamClient) WatchTrades(ctx context.Context, contract string, handler func(types.PublicTrade), errHandler func(error)) error {
 	var conn *ws.Conn = s.connection()
 	conn.Start(ctx)
-	return conn.Subscribe(&ws.Subscription{
+	return conn.SubscribeContext(ctx, &ws.Subscription{
 		Channel: chanTrades,
 		Payload: []string{contract},
 		Handler: func(event string, result []byte) {
@@ -339,7 +344,7 @@ func (s *StreamClient) WatchOrderBook(ctx context.Context, contract string, inte
 
 	var conn *ws.Conn = s.connection()
 	conn.Start(ctx)
-	return conn.Subscribe(&ws.Subscription{
+	return conn.SubscribeContext(ctx, &ws.Subscription{
 		Channel: chanOrderBook,
 		Payload: []string{contract, interval, strconv.Itoa(level)},
 		Reset:   func() { drv.Reset(ctx) },
@@ -379,7 +384,7 @@ func (s *StreamClient) WatchOrders(ctx context.Context, contract string, handler
 	}
 	var conn *ws.Conn = s.connection()
 	conn.Start(ctx)
-	return conn.Subscribe(&ws.Subscription{
+	return conn.SubscribeContext(ctx, &ws.Subscription{
 		Channel: chanOrders,
 		Payload: payload,
 		Private: true,
@@ -416,7 +421,7 @@ func (s *StreamClient) WatchPositions(ctx context.Context, contract string, hand
 	}
 	var conn *ws.Conn = s.connection()
 	conn.Start(ctx)
-	return conn.Subscribe(&ws.Subscription{
+	return conn.SubscribeContext(ctx, &ws.Subscription{
 		Channel: chanPositions,
 		Payload: payload,
 		Private: true,

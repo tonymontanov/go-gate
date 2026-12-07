@@ -12,7 +12,9 @@ RESPONSIBILITIES:
   - subscribe with buffering (registered even while disconnected, applied on connect);
   - resubscribe after reconnect, fully transparent to the caller;
   - dispatch incoming data pushes to subscription handlers;
-  - graceful shutdown via ctx / Close.
+  - per-subscription teardown when the subscriber's ctx is cancelled
+    (SubscribeContext) — the connection itself stays up;
+  - graceful shutdown via Close.
 
 SUBSCRIPTION MODEL:
   Multiple handlers may share one server subscription key (channel|payload): e.g.
@@ -21,9 +23,22 @@ SUBSCRIPTION MODEL:
   handlers registered on that channel; each handler filters by contract itself.
 
 LIFETIME:
-  Start(ctx) wins once — the connection lives until that ctx is cancelled or
-  Close() is called. Individual Watch* calls cannot be cancelled independently
-  (mirrors the sibling SDKs); cancel the shared ctx or Close the section.
+  The connection (supervisor + socket) lives until Close(). It is shared by
+  every Watch* of the section, so the ctx passed to Start bounds nothing: up to
+  v2.9.0 the supervisor ran on the ctx of the FIRST caller and exited for good
+  when that ctx was cancelled, while later Subscribe calls queued "until
+  connect" with no error — every stream of the section went silent until the
+  process restarted. A Watch* caller's ctx now ends only its own handler
+  (SubscribeContext): the handler is removed, and when it was the last one of
+  its channel|payload key the server subscription is cancelled (unsubscribe).
+
+CONCURRENCY:
+  - mu guards the registries, socket, closed and cancel.
+  - subMu serialises a registry change together with its wire command
+    (subscribe / unsubscribe), so the two commands of one key reach the server
+    in registry order. Lock order: subMu → mu, subMu → writeMu.
+  - Registry slices are never modified in place on removal (copy-on-write):
+    dispatch iterates a slice it read under RLock without holding the lock.
 
 ERROR STRATEGY:
   - transient socket errors → reconnect;
@@ -91,6 +106,7 @@ type Conn struct {
 	closed    bool
 	cancel    context.CancelFunc
 
+	subMu     sync.Mutex
 	writeMu   sync.Mutex
 	startOnce sync.Once
 }
@@ -109,12 +125,21 @@ func NewConn(cfg Config, signer *auth.Signer, log gatelog.Logger) *Conn {
 	}
 }
 
-// Start launches the supervisor loop (connect→read→reconnect). Idempotent;
-// the first ctx wins. Stops on ctx cancellation or Close.
+// Start launches the supervisor loop (connect→read→reconnect). Idempotent.
+//
+// The supervisor lives until Close(). ctx bounds only this call (its values
+// are kept, its cancellation is NOT): the connection is shared by every Watch*
+// of the section, so its lifetime cannot belong to whichever caller happened
+// to be first (see LIFETIME in the file header). Start after Close is a no-op.
 func (c *Conn) Start(ctx context.Context) {
 	c.startOnce.Do(func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.closed {
+			return // Close() came first: nothing to supervise
+		}
 		var supCtx context.Context
-		supCtx, c.cancel = context.WithCancel(ctx)
+		supCtx, c.cancel = context.WithCancel(context.WithoutCancel(ctx))
 		go c.supervise(supCtx)
 	})
 }
@@ -127,6 +152,8 @@ func (c *Conn) Subscribe(sub *Subscription) error {
 	}
 	var key string = sub.key()
 
+	c.subMu.Lock()
+	defer c.subMu.Unlock()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -142,6 +169,79 @@ func (c *Conn) Subscribe(sub *Subscription) error {
 		return nil // applied on (re)connect, or key already subscribed
 	}
 	return c.sendSubscribe(socket, sub)
+}
+
+// SubscribeContext is Subscribe tied to ctx: once ctx is cancelled the handler
+// is removed (detach), and when it was the last handler of its channel|payload
+// key the server subscription is cancelled. The connection and every other
+// handler stay up. A ctx that can never be cancelled keeps the handler until
+// Close.
+func (c *Conn) SubscribeContext(ctx context.Context, sub *Subscription) error {
+	var err error = c.Subscribe(sub)
+	if err != nil {
+		return err
+	}
+	if ctx == nil || ctx.Done() == nil {
+		return nil
+	}
+	context.AfterFunc(ctx, func() {
+		if derr := c.detach(sub); derr != nil {
+			c.logger.Debug("ws: unsubscribe on ctx cancel failed",
+				gatelog.Str("channel", sub.Channel), gatelog.Err(derr))
+		}
+	})
+	return nil
+}
+
+// detach removes sub from the registries. When sub was the last handler of its
+// key and the socket is up, the unsubscribe command is sent.
+func (c *Conn) detach(sub *Subscription) error {
+	var key string = sub.key()
+
+	c.subMu.Lock()
+	defer c.subMu.Unlock()
+	c.mu.Lock()
+	var rest []*Subscription
+	var removed bool
+	rest, removed = withoutSub(c.subsByKey[key], sub)
+	if !removed {
+		c.mu.Unlock()
+		return nil // already detached
+	}
+	if len(rest) == 0 {
+		delete(c.subsByKey, key)
+	} else {
+		c.subsByKey[key] = rest
+	}
+	var sameChannel []*Subscription
+	sameChannel, _ = withoutSub(c.byChannel[sub.Channel], sub)
+	if len(sameChannel) == 0 {
+		delete(c.byChannel, sub.Channel)
+	} else {
+		c.byChannel[sub.Channel] = sameChannel
+	}
+	var socket *websocket.Conn = c.socket
+	c.mu.Unlock()
+
+	if socket == nil || len(rest) > 0 {
+		return nil // not connected, or other handlers still use the key
+	}
+	return c.sendRequest(socket, sub, eventUnsubscribe)
+}
+
+// withoutSub returns a NEW slice without sub (the input is not modified:
+// dispatch may be iterating it) and whether sub was found.
+func withoutSub(subs []*Subscription, sub *Subscription) ([]*Subscription, bool) {
+	var i int
+	for i = 0; i < len(subs); i++ {
+		if subs[i] == sub {
+			var out []*Subscription = make([]*Subscription, 0, len(subs)-1)
+			out = append(out, subs[:i]...)
+			out = append(out, subs[i+1:]...)
+			return out, true
+		}
+	}
+	return subs, false
 }
 
 // ErrConnClosed is returned by Subscribe after Close.
@@ -384,11 +484,17 @@ func (c *Conn) pingLoop(ctx context.Context, socket *websocket.Conn) {
 
 // sendSubscribe builds and writes a subscribe command (with auth for private).
 func (c *Conn) sendSubscribe(socket *websocket.Conn, sub *Subscription) error {
+	return c.sendRequest(socket, sub, eventSubscribe)
+}
+
+// sendRequest builds and writes a subscribe / unsubscribe command for sub
+// (with auth for private channels; Gate signs channel, event and time).
+func (c *Conn) sendRequest(socket *websocket.Conn, sub *Subscription, event string) error {
 	var ts int64 = time.Now().Unix()
 	var req request = request{
 		Time:    ts,
 		Channel: sub.Channel,
-		Event:   eventSubscribe,
+		Event:   event,
 		Payload: sub.Payload,
 	}
 	if sub.Private {
@@ -397,7 +503,7 @@ func (c *Conn) sendSubscribe(socket *websocket.Conn, sub *Subscription) error {
 		}
 		var sign string
 		var err error
-		sign, err = c.signer.SignWS(sub.Channel, eventSubscribe, ts)
+		sign, err = c.signer.SignWS(sub.Channel, event, ts)
 		if err != nil {
 			return err
 		}

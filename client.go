@@ -134,7 +134,8 @@ func (c *Client) Signer() *auth.Signer { return c.signer }
 func (c *Client) REST() *rest.Client { return c.rest }
 
 // Close releases resources (idle HTTP connections). Safe to call multiple times.
-// WS streams terminate on cancellation of their contexts.
+// WS connections live until the section's StreamClient.Close; cancelling the
+// ctx of a Watch* call removes only that handler.
 func (c *Client) Close() error {
 	if c == nil {
 		return nil

@@ -13,15 +13,20 @@ payload — there is no account user-id in the payload; the per-subscribe auth
 signature identifies the account.
 
 GENERAL PATTERN PER WATCH*:
-  1. Lazily create + Start the shared ws.Conn under ctx (first ctx wins).
+  1. Lazily create + Start the shared ws.Conn (it lives until Close).
   2. Register a subscription whose handler parses the push and (where applicable)
      filters by currency pair, then invokes the user callback.
   3. Return nil, or a setup error (e.g. a private channel without credentials),
      which is also delivered to errHandler.
 
 Local parse errors are logged and dropped (not sent to errHandler) to avoid noise
-on a single malformed frame. The stream lives until the ctx passed to the first
-Watch* is cancelled, or the section's connection is closed.
+on a single malformed frame.
+
+A Watch* handler lives until its ctx is cancelled (the handler is removed;
+the last handler of a channel+payload also unsubscribes it on the server) or
+the section's connection is closed (StreamClient.Close). Cancelling a ctx
+never closes the shared connection (up to v2.9.0 the ctx of the FIRST Watch*
+owned it and its cancellation silenced every stream of the section).
 
 WatchOrderBook maintains a local L2 book from the spot.order_book_update
 incremental channel, backed by REST snapshots (shared orderbook engine).
@@ -135,7 +140,7 @@ func (p *bookTickerPush) toBookTicker() types.BookTicker {
 func (s *StreamClient) WatchBookTicker(ctx context.Context, currencyPair string, handler func(types.BookTicker), errHandler func(error)) error {
 	var conn *ws.Conn = s.connection()
 	conn.Start(ctx)
-	return conn.Subscribe(&ws.Subscription{
+	return conn.SubscribeContext(ctx, &ws.Subscription{
 		Channel: chanBookTicker,
 		Payload: []string{currencyPair},
 		Handler: func(event string, result []byte) {
@@ -157,7 +162,7 @@ func (s *StreamClient) WatchBookTicker(ctx context.Context, currencyPair string,
 func (s *StreamClient) WatchTickers(ctx context.Context, currencyPair string, handler func(types.Ticker), errHandler func(error)) error {
 	var conn *ws.Conn = s.connection()
 	conn.Start(ctx)
-	return conn.Subscribe(&ws.Subscription{
+	return conn.SubscribeContext(ctx, &ws.Subscription{
 		Channel: chanTickers,
 		Payload: []string{currencyPair},
 		Handler: func(event string, result []byte) {
@@ -200,7 +205,7 @@ func (p *tradePush) toPublicTrade() types.PublicTrade {
 func (s *StreamClient) WatchTrades(ctx context.Context, currencyPair string, handler func(types.PublicTrade), errHandler func(error)) error {
 	var conn *ws.Conn = s.connection()
 	conn.Start(ctx)
-	return conn.Subscribe(&ws.Subscription{
+	return conn.SubscribeContext(ctx, &ws.Subscription{
 		Channel: chanTrades,
 		Payload: []string{currencyPair},
 		Handler: func(event string, result []byte) {
@@ -318,7 +323,7 @@ func (s *StreamClient) WatchOrderBook(ctx context.Context, currencyPair string, 
 
 	var conn *ws.Conn = s.connection()
 	conn.Start(ctx)
-	return conn.Subscribe(&ws.Subscription{
+	return conn.SubscribeContext(ctx, &ws.Subscription{
 		Channel: chanOrderBook,
 		// Calibrated live (2026-06-12): Gate spot.order_book_update takes a
 		// 2-element payload [currency_pair, interval] — NO depth/level element
@@ -363,7 +368,7 @@ func (s *StreamClient) WatchOrders(ctx context.Context, currencyPair string, han
 	}
 	var conn *ws.Conn = s.connection()
 	conn.Start(ctx)
-	return conn.Subscribe(&ws.Subscription{
+	return conn.SubscribeContext(ctx, &ws.Subscription{
 		Channel: chanOrders,
 		Payload: payload,
 		Private: true,
@@ -431,7 +436,7 @@ func (s *StreamClient) WatchUserTrades(ctx context.Context, currencyPair string,
 	}
 	var conn *ws.Conn = s.connection()
 	conn.Start(ctx)
-	return conn.Subscribe(&ws.Subscription{
+	return conn.SubscribeContext(ctx, &ws.Subscription{
 		Channel: chanUserTrades,
 		Payload: payload,
 		Private: true,
@@ -484,7 +489,7 @@ func (s *StreamClient) WatchBalances(ctx context.Context, handler func([]types.B
 	}
 	var conn *ws.Conn = s.connection()
 	conn.Start(ctx)
-	return conn.Subscribe(&ws.Subscription{
+	return conn.SubscribeContext(ctx, &ws.Subscription{
 		Channel: chanBalances,
 		Private: true,
 		Handler: func(event string, result []byte) {
