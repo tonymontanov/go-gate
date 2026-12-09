@@ -41,6 +41,25 @@ Three-layer composition (mirrors go-okx):
   `StreamClient.Close` (before, the ctx of the FIRST `Watch*` owned it and its cancellation
   silenced every stream of the section); the ctx of a `Watch*` now removes only that handler, and
   the last handler of a channel also unsubscribes it on the server (a private unsubscribe is signed).
+- ✅ **v2.11.0** (2026-12-09) — forced reconnect, a spot order-stream reset hook and per-row batch
+  cancel outcomes; additive, no existing method or field changed. `StreamClient.Reconnect(reason)`
+  (futures, spot; `internal/ws.Conn.Reconnect`) closes the section socket: the supervisor redials
+  with the usual backoff and re-subscribes every channel, the `Reset` hooks run on the new socket;
+  public and private channels share the socket, so all of them reconnect; nil before the first
+  `Watch*`, an error after `Close`. Spot `WatchOrdersWithReset(ctx, pair, handler, errHandler,
+  onReset)` — the futures contract: `onReset` runs on every connect of the socket that carries the
+  channel (also the first one, when the subscription is registered before the dial), before the
+  resubscribe, under the connection lock (keep it short, do not call back into the stream);
+  `WatchOrders` = `WatchOrdersWithReset` with nil. `TradingClient.CancelBatchOrdersWithResults`
+  (futures, spot) — same endpoint and body as `CancelBatchOrders`, returns one `types.CancelBatchResult`
+  per request in input order with `gate.BatchRowStatus`: `succeeded` (id map entry dropped),
+  `rejected` (row label / message, `*gate.Error` with HTTP status 0; id map entry kept), `no_answer`
+  (the request error, or no answer row for it), `not_sent` (invalid row; the other rows are still
+  sent). Answer rows are matched by id (spot: id or text), a row without either only by position in
+  an answer aligned with the request (`internal/batchrows`). Not verified live: which id the futures
+  batch cancel puts into the row of a request sent by client text (an unmatched row leaves the
+  request `no_answer`). Not done: per-row results for batch create / amend and per-chunk amend
+  errors (`ModifyBatchOrders` still joins the chunk errors).
 - ✅ **M1** — module + internal scaffolding (auth/rest/codec/gateerr/gatelog) + root package
   (client/config/errors/logger/rate-limit-event). Build/vet/gofmt clean; unit + transport tests green.
 - ✅ **M2** — `futures/` section: `Client` + factory (`gate_futures` terminology), `types/`

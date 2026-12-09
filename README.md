@@ -28,15 +28,17 @@ Three layers, composed so each trading section stays independent and testable:
 ```
 gate.Client                       root: shared signer, REST transport, logger, config
   ├─ Futures() → futures.Client   one package per Gate section (named per Gate's own terms)
-  │    ├─ Trading()    REST: create/amend/cancel (single + batch), cancel-all, countdown
+  │    ├─ Trading()    REST: create/amend/cancel (single + batch, batch cancel with per-row results), cancel-all, countdown
   │    ├─ Account()    REST: positions, leverage, position mode, close
   │    ├─ MarketData() REST: contracts, order book, candlesticks, tickers
-  │    └─ Stream()     WS:  book ticker (BBO), order book (L2), tickers, trades, orders (+reset hook), usertrades, positions
+  │    └─ Stream()     WS:  book ticker (BBO), order book (L2), tickers, trades, orders (+reset hook), usertrades, positions;
+  │                         Reconnect (forced redial of the section socket)
   ├─ Spot() → spot.Client         Gate Spot (currency pairs, base amounts)
-  │    ├─ Trading()    REST: create/amend(PATCH)/cancel (single + batch), cancel-all, countdown
+  │    ├─ Trading()    REST: create/amend(PATCH)/cancel (single + batch, batch cancel with per-row results), cancel-all, countdown
   │    ├─ Account()    REST: per-currency balances (available/locked)
   │    ├─ MarketData() REST: currency pairs, order book, candlesticks, tickers
-  │    └─ Stream()     WS:  book ticker (BBO), order book (L2), tickers, trades, orders, usertrades, balances
+  │    └─ Stream()     WS:  book ticker (BBO), order book (L2), tickers, trades, orders (+reset hook), usertrades, balances;
+  │                         Reconnect (forced redial of the section socket)
   └─ Delivery() → delivery.Client Gate Delivery (dated futures, e.g. BTC_USDT_20240329)
        ├─ Trading()    REST: same order model as futures (single + batch), cancel-all, countdown
        ├─ Account()    REST: positions, leverage, position mode, close, settlements
