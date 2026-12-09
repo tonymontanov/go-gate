@@ -101,6 +101,8 @@ func lifetimeResult(channel string, payload []string) any {
 		return []map[string]any{{"contract": contract, "size": 1, "entry_price": "1"}}
 	case chanUserTrades:
 		return []map[string]any{{"id": "1", "contract": contract, "order_id": "1", "size": 1, "price": "1", "role": "maker"}}
+	case chanOrders:
+		return []map[string]any{{"id": 1, "contract": contract, "size": 1, "left": 1, "price": "1", "status": "open"}}
 	default:
 		return []any{}
 	}

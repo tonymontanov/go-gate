@@ -11,6 +11,8 @@ RESPONSIBILITIES:
   - heartbeat (application-level ping on cfg.PingChannel);
   - subscribe with buffering (registered even while disconnected, applied on connect);
   - resubscribe after reconnect, fully transparent to the caller;
+  - forced reconnect on request (Reconnect) for a consumer that sees a
+    silent stream on an open socket;
   - dispatch incoming data pushes to subscription handlers;
   - per-subscription teardown when the subscriber's ctx is cancelled
     (SubscribeContext) — the connection itself stays up;
@@ -244,8 +246,41 @@ func withoutSub(subs []*Subscription, sub *Subscription) ([]*Subscription, bool)
 	return subs, false
 }
 
-// ErrConnClosed is returned by Subscribe after Close.
+// ErrConnClosed is returned by Subscribe and Reconnect after Close.
 var ErrConnClosed = errors.New("ws: connection closed")
+
+/*
+Reconnect drops the current socket on purpose; the supervisor then goes
+through its usual path — backoff → dial → Reset hooks → resubscribe of every
+registered key. It is meant for a consumer that sees a stream go silent while
+the socket stays open (a stalled flow that neither the read deadline nor the
+ping has detected yet): only a fresh socket makes the server push again.
+
+The Conn carries public and private channels alike, so every stream of the
+connection reconnects, not only the one the caller cares about.
+
+Returns nil when there is no socket to drop (not started yet, or between a
+failed dial and the next attempt — the next socket is fresh anyway) and
+ErrConnClosed after Close. Non-blocking: the redial happens on the supervisor
+goroutine. The read error of the dropped socket is logged as an ordinary
+connection error.
+*/
+func (c *Conn) Reconnect(reason string) error {
+	c.mu.RLock()
+	var closed bool = c.closed
+	var s *websocket.Conn = c.socket
+	c.mu.RUnlock()
+	if closed {
+		return ErrConnClosed
+	}
+	c.logger.Info("ws: reconnect requested", gatelog.Str("url", c.cfg.URL), gatelog.Str("reason", reason))
+	if s == nil {
+		return nil
+	}
+	// readLoop gets a read error on the closed socket, connectAndRun returns
+	// it and supervise redials.
+	return s.Close()
+}
 
 // Close shuts down the connection. Safe to call multiple times.
 func (c *Conn) Close() error {

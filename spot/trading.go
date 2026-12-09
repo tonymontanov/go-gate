@@ -9,6 +9,7 @@ Trading sub-client for the Gate Spot section. Implements:
   - ModifyBatchOrders    : POST   /spot/amend_batch_orders (native, ≤5/req)
   - CancelOrder          : DELETE /spot/orders/{order_id}?currency_pair=
   - CancelBatchOrders    : POST   /spot/cancel_batch_orders  (body: [{currency_pair,id}])
+    (+ CancelBatchOrdersWithResults: the outcome of every request row)
   - CancelAllOrders      : DELETE /spot/orders?currency_pair=
   - CancelForgottenOrders: GetOpenOrders + age filter + CancelBatchOrders
   - CountdownCancelAll   : POST   /spot/countdown_cancel_all
@@ -38,6 +39,7 @@ import (
 	"time"
 
 	gate "github.com/tonymontanov/go-gate/v2"
+	"github.com/tonymontanov/go-gate/v2/internal/batchrows"
 	"github.com/tonymontanov/go-gate/v2/internal/rest"
 	"github.com/tonymontanov/go-gate/v2/spot/types"
 )
@@ -661,6 +663,140 @@ func (t *TradingClient) CancelBatchOrders(ctx context.Context, reqs []types.Canc
 		return errors.Join(aggErrs...)
 	}
 	return nil
+}
+
+/*
+CancelBatchOrdersWithResults is CancelBatchOrders with the outcome of every
+request row (same endpoint and body: an array of {currency_pair, id}). It
+returns one types.CancelBatchResult per input request, in input order, and the
+error of the request as a whole (nil when the venue answered with a parsable
+body).
+
+Unlike CancelBatchOrders, a row without CurrencyPair or without OrderID /
+ClientOrderID does not stop the batch: it is reported as gate.BatchRowNotSent
+and the other rows are sent. When every row is invalid, nothing is sent and the
+error is nil.
+
+Answer rows are matched to the requests by their "id" or "text"
+(internal/batchrows): the first request sent with that id; a row with neither
+only by its position, in an answer as long as the request whose matched rows
+all sit at their own index. A row whose id and text match no request answers
+nothing (the request stays gate.BatchRowNoAnswer).
+
+Row outcome: succeeded=false → gate.BatchRowRejected with the row's label (the
+id map entry is kept); otherwise → gate.BatchRowSucceeded (the id map entry is
+dropped). On a request error every sent row is gate.BatchRowNoAnswer with that
+error in Err.
+*/
+func (t *TradingClient) CancelBatchOrdersWithResults(ctx context.Context, reqs []types.CancelOrderRequest) ([]types.CancelBatchResult, error) {
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	var results []types.CancelBatchResult = make([]types.CancelBatchResult, len(reqs))
+	var items []map[string]any = make([]map[string]any, 0, len(reqs))
+	var ids []string = make([]string, 0, len(reqs))
+	var sentIdx []int = make([]int, 0, len(reqs))
+	var i int
+	for i = 0; i < len(reqs); i++ {
+		if reqs[i].CurrencyPair == "" {
+			results[i].Status = gate.BatchRowNotSent
+			results[i].Err = gate.NewError(gate.ErrorKindInvalidRequest, "",
+				fmt.Sprintf("trading.CancelBatchOrders: req[%d] has no CurrencyPair", i), nil)
+			continue
+		}
+		var id string = orderIDPath(reqs[i].OrderID, reqs[i].ClientOrderID)
+		if id == "" {
+			results[i].Status = gate.BatchRowNotSent
+			results[i].Err = gate.NewError(gate.ErrorKindInvalidRequest, "",
+				fmt.Sprintf("trading.CancelBatchOrders: req[%d] has no valid OrderID/ClientOrderID", i), nil)
+			continue
+		}
+		results[i].ID = id
+		items = append(items, map[string]any{"currency_pair": reqs[i].CurrencyPair, "id": id})
+		ids = append(ids, id)
+		sentIdx = append(sentIdx, i)
+	}
+	if len(ids) == 0 {
+		return results, nil
+	}
+
+	var sent []types.CancelOrderRequest = make([]types.CancelOrderRequest, 0, len(sentIdx))
+	for i = 0; i < len(sentIdx); i++ {
+		sent = append(sent, reqs[sentIdx[i]])
+	}
+	var resp rest.Response
+	var err error
+	resp, _, err = t.c.rest().Do(ctx, rest.Options{
+		Method: "POST",
+		Path:   t.batchCancelPath(),
+		Body:   items,
+		Signed: true,
+		Meta: rest.RequestMeta{
+			OrderCount: len(items),
+			Symbols:    uniqueContractsCancel(sent),
+			Category:   string(gate.RateLimitCategoryCancel),
+		},
+	})
+	if err == nil {
+		var rows []batchSpotOrderPayload
+		if parseErr := resp.UnmarshalData(&rows); parseErr != nil {
+			err = gate.NewError(gate.ErrorKindUnknown, "", "trading.CancelBatchOrders: parse", parseErr)
+		} else {
+			t.applyCancelRows(reqs, sentIdx, ids, rows, results)
+			return results, nil
+		}
+	}
+	for i = 0; i < len(sentIdx); i++ {
+		results[sentIdx[i]].Status = gate.BatchRowNoAnswer
+		results[sentIdx[i]].Err = err
+	}
+	return results, err
+}
+
+// applyCancelRows fills the results of the sent requests from the answer rows
+// (see CancelBatchOrdersWithResults for the matching rules).
+func (t *TradingClient) applyCancelRows(
+	reqs []types.CancelOrderRequest, sentIdx []int, ids []string,
+	rows []batchSpotOrderPayload, results []types.CancelBatchResult,
+) {
+	var rowKeys [][]string = make([][]string, len(rows))
+	var k int
+	for k = 0; k < len(rows); k++ {
+		rowKeys[k] = []string{rows[k].ID, rows[k].Text}
+	}
+	var rowOf []int
+	var byPosition []bool
+	rowOf, byPosition = batchrows.Match(rowKeys, ids)
+	var j int
+	for j = 0; j < len(sentIdx); j++ {
+		var r *types.CancelBatchResult = &results[sentIdx[j]]
+		if rowOf[j] < 0 {
+			r.Status = gate.BatchRowNoAnswer
+			continue
+		}
+		var row batchSpotOrderPayload = rows[rowOf[j]]
+		r.AnswerID = row.ID
+		r.ByPosition = byPosition[j]
+		if row.Succeeded != nil && !*row.Succeeded {
+			var msg string = row.Message
+			if msg == "" {
+				msg = row.Detail
+			}
+			r.Status = gate.BatchRowRejected
+			r.Label = row.Label
+			r.Message = msg
+			r.Err = &gate.Error{Kind: gate.MapLabel(row.Label, 400), Label: row.Label, Message: msg}
+			continue
+		}
+		r.Status = gate.BatchRowSucceeded
+		// The map is keyed by the normalized text ("t-…"), which is the sent
+		// id of a row cancelled by client text.
+		if reqs[sentIdx[j]].OrderID != "" {
+			t.forgetMapping("", ids[j])
+		} else {
+			t.forgetMapping(ids[j], "")
+		}
+	}
 }
 
 /*

@@ -25,6 +25,10 @@ the last handler of a channel+payload also unsubscribes it on the server) or
 the section's connection is closed (StreamClient.Close). Cancelling a ctx
 never closes the shared connection (up to v2.9.0 the ctx of the FIRST Watch*
 owned it and its cancellation silenced every stream of the section).
+
+StreamClient.Reconnect drops the shared socket on request (a consumer that
+sees a silent private stream on an open socket); every stream of the section
+is redialled and resubscribed.
 */
 
 package futures
@@ -97,6 +101,26 @@ func (s *StreamClient) Close() error {
 		return s.conn.Close()
 	}
 	return nil
+}
+
+/*
+Reconnect drops the section's socket on purpose and lets the connection
+supervisor redial it: backoff → dial → the reset hooks of WatchOrdersWithReset
+→ resubscribe of every registered channel. Use it when a private stream goes
+silent while the socket stays open — resubscribing on the same socket does not
+help then, a fresh socket does.
+
+Gate serves public and private channels of a section on ONE socket, so every
+stream of this StreamClient reconnects (order book, tickers, trades included);
+a book maintained by WatchOrderBook re-seeds from REST as on any reconnect.
+Pushes sent by the venue while the socket was down are not replayed.
+
+Returns nil when there is no socket to drop (no Watch* yet, or the supervisor
+is between dial attempts) and an error once the stream is closed. Does not
+wait for the redial. reason goes to the log line only.
+*/
+func (s *StreamClient) Reconnect(reason string) error {
+	return s.connection().Reconnect(reason)
 }
 
 func toWsConfig(cfg gate.Config) ws.Config {
