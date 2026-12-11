@@ -365,6 +365,11 @@ func (c *Conn) connectAndRun(ctx context.Context) error {
 
 	// Snapshot one subscription per unique key (call Reset before resubscribe).
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = socket.Close()
+		return ErrConnClosed
+	}
 	c.socket = socket
 	var toSubscribe []*Subscription = make([]*Subscription, 0, len(c.subsByKey))
 	for _, subs := range c.subsByKey {

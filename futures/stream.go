@@ -97,10 +97,7 @@ func (s *StreamClient) connection() *ws.Conn {
 
 // Close shuts down the WebSocket connection, terminating all subscriptions.
 func (s *StreamClient) Close() error {
-	if s.conn != nil {
-		return s.conn.Close()
-	}
-	return nil
+	return s.connection().Close()
 }
 
 /*

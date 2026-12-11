@@ -12,6 +12,10 @@ connector can wrap it with minimal glue.
 > (v2.0) are implemented. The remaining sections land in later versions. See
 > `docs/` for the full spec.
 
+## v2.11.1
+
+`Stream().Close()` stops the spot or futures stream even when the first watch is still starting. A connection finishing its handshake during shutdown is closed before subscriptions resume.
+
 ## Install
 
 ```bash
